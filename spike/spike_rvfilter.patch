@@ -1,0 +1,173 @@
+diff --git a/disasm/disasm.cc b/disasm/disasm.cc
+index c2e55607..2f5a7c63 100644
+--- a/disasm/disasm.cc
++++ b/disasm/disasm.cc
+@@ -1261,6 +1261,10 @@ void disassembler_t::add_instructions(const isa_parser_t* isa, bool strict)
+   }
+ 
+   DEFINE_RTYPE(add);
++  DEFINE_RTYPE(ruleload);
++  DEFINE_RTYPE(rulematch);
++  DEFINE_RTYPE(ipmatch);
++  DEFINE_RTYPE(inrange);
+   DEFINE_RTYPE(sub);
+   DEFINE_RTYPE(sll);
+   DEFINE_RTYPE(slt);
+diff --git a/riscv/encoding.h b/riscv/encoding.h
+index 433bfe7d..3d051813 100644
+--- a/riscv/encoding.h
++++ b/riscv/encoding.h
+@@ -607,6 +607,14 @@
+ #define MASK_ABSW 0xfff0707f
+ #define MATCH_ADD 0x33
+ #define MASK_ADD 0xfe00707f
++#define MATCH_RULELOAD 0x0000200b
++#define MASK_RULELOAD 0xfe00707f
++#define MATCH_RULEMATCH 0x0000300b
++#define MASK_RULEMATCH 0xfe00707f
++#define MATCH_IPMATCH 0x0000000b
++#define MASK_IPMATCH 0xfe00707f
++#define MATCH_INRANGE 0x0000100b
++#define MASK_INRANGE 0xfe00707f
+ #define MATCH_ADD_UW 0x800003b
+ #define MASK_ADD_UW 0xfe00707f
+ #define MATCH_ADDD 0x8600601b
+@@ -4503,6 +4511,10 @@ DECLARE_INSN(aaddu, MATCH_AADDU, MASK_AADDU)
+ DECLARE_INSN(abs, MATCH_ABS, MASK_ABS)
+ DECLARE_INSN(absw, MATCH_ABSW, MASK_ABSW)
+ DECLARE_INSN(add, MATCH_ADD, MASK_ADD)
++DECLARE_INSN(ruleload, MATCH_RULELOAD, MASK_RULELOAD)
++DECLARE_INSN(rulematch, MATCH_RULEMATCH, MASK_RULEMATCH)
++DECLARE_INSN(ipmatch, MATCH_IPMATCH, MASK_IPMATCH)
++DECLARE_INSN(inrange, MATCH_INRANGE, MASK_INRANGE)
+ DECLARE_INSN(add_uw, MATCH_ADD_UW, MASK_ADD_UW)
+ DECLARE_INSN(addd, MATCH_ADDD, MASK_ADDD)
+ DECLARE_INSN(addi, MATCH_ADDI, MASK_ADDI)
+diff --git a/riscv/insns/inrange.h b/riscv/insns/inrange.h
+new file mode 100644
+index 00000000..2635c0a4
+--- /dev/null
++++ b/riscv/insns/inrange.h
+@@ -0,0 +1,14 @@
++// RV-Filter (SPDX-License-Identifier: BSD-3-Clause, same as Spike)
++// inrange rd, rs1, rs2   (custom-0, funct3=001)
++// rs1 = [ src port (31:16) | dst port (15:0) ]
++// rs2 = [ src lo (63:48) | src hi (47:32) | dst lo (31:16) | dst hi (15:0) ]
++// rd = 1 if both ports are inside their ranges, else 0
++require_rv64;
++uint16_t inr_sp  = (uint16_t)(RS1 >> 16);
++uint16_t inr_dp  = (uint16_t)RS1;
++uint16_t inr_slo = (uint16_t)(RS2 >> 48);
++uint16_t inr_shi = (uint16_t)(RS2 >> 32);
++uint16_t inr_dlo = (uint16_t)(RS2 >> 16);
++uint16_t inr_dhi = (uint16_t)RS2;
++WRITE_RD((inr_sp >= inr_slo && inr_sp <= inr_shi &&
++          inr_dp >= inr_dlo && inr_dp <= inr_dhi) ? 1 : 0);
+diff --git a/riscv/insns/ipmatch.h b/riscv/insns/ipmatch.h
+new file mode 100644
+index 00000000..f63efa6b
+--- /dev/null
++++ b/riscv/insns/ipmatch.h
+@@ -0,0 +1,10 @@
++// RV-Filter (SPDX-License-Identifier: BSD-3-Clause, same as Spike)
++// ipmatch rd, rs1, rs2   (custom-0, funct3=000)
++// rs1[31:0]  = packet IP (source or destination)
++// rs2[63:32] = mask, rs2[31:0] = rule IP, already masked
++// rd = 1 if (packet IP & mask) == rule IP, else 0
++require_rv64;
++uint32_t ipm_pkt  = (uint32_t)RS1;
++uint32_t ipm_mask = (uint32_t)(RS2 >> 32);
++uint32_t ipm_rule = (uint32_t)RS2;
++WRITE_RD((ipm_pkt & ipm_mask) == ipm_rule ? 1 : 0);
+diff --git a/riscv/insns/ruleload.h b/riscv/insns/ruleload.h
+new file mode 100644
+index 00000000..fabea89e
+--- /dev/null
++++ b/riscv/insns/ruleload.h
+@@ -0,0 +1,16 @@
++// RV-Filter (SPDX-License-Identifier: BSD-3-Clause, same as Spike)
++// ruleload rd, rs1, rs2   (custom-0, funct3=010)
++// rs1 = memory address of a packed rule (4 x 64 bits), rs2 = slot (0..63)
++// rs1 = 0 clears the table
++require_rv64;
++extern uint64_t rvf_tab[64][4];
++extern uint64_t rvf_valid;
++if (RS1 == 0) {
++  rvf_valid = 0;
++} else {
++  unsigned rvl_slot = RS2 & 63;
++  for (int rvl_k = 0; rvl_k < 4; rvl_k++)
++    rvf_tab[rvl_slot][rvl_k] = MMU.load<uint64_t>(RS1 + 8 * rvl_k);
++  rvf_valid |= (1ULL << rvl_slot);
++}
++WRITE_RD(0);
+diff --git a/riscv/insns/rulematch.h b/riscv/insns/rulematch.h
+new file mode 100644
+index 00000000..769c8cf8
+--- /dev/null
++++ b/riscv/insns/rulematch.h
+@@ -0,0 +1,28 @@
++// RV-Filter (SPDX-License-Identifier: BSD-3-Clause, same as Spike)
++// rulematch rd, rs1, rs2   (custom-0, funct3=011)
++// rs1 = [ src IP (63:32) | dst IP (31:0) ]
++// rs2 = [ src port (39:24) | dst port (23:8) | proto (7:0) ]
++// rd  = number of the first (lowest) matching slot in the table, or -1
++// In hardware all slots are compared at the same time; here we loop over them.
++require_rv64;
++extern uint64_t rvf_tab[64][4];
++extern uint64_t rvf_valid;
++uint32_t rmt_sip = (uint32_t)(RS1 >> 32);
++uint32_t rmt_dip = (uint32_t)RS1;
++uint16_t rmt_sp  = (uint16_t)(RS2 >> 24);
++uint16_t rmt_dp  = (uint16_t)(RS2 >> 8);
++uint32_t rmt_pr  = (uint32_t)(RS2 & 0xff);
++reg_t rmt_hit = (reg_t)-1;
++for (int rmt_i = 0; rmt_i < 64; rmt_i++) {
++  if (!((rvf_valid >> rmt_i) & 1)) continue;
++  uint64_t rmt_s = rvf_tab[rmt_i][0], rmt_d = rvf_tab[rmt_i][1];
++  uint64_t rmt_p = rvf_tab[rmt_i][2], rmt_w = rvf_tab[rmt_i][3];
++  if ((rmt_sip & (uint32_t)(rmt_s >> 32)) != (uint32_t)rmt_s) continue;
++  if ((rmt_dip & (uint32_t)(rmt_d >> 32)) != (uint32_t)rmt_d) continue;
++  if (rmt_sp < (uint16_t)(rmt_p >> 48) || rmt_sp > (uint16_t)(rmt_p >> 32)) continue;
++  if (rmt_dp < (uint16_t)(rmt_p >> 16) || rmt_dp > (uint16_t)rmt_p) continue;
++  if ((rmt_pr & (uint32_t)(rmt_w >> 32)) != (uint32_t)rmt_w) continue;
++  rmt_hit = (reg_t)rmt_i;
++  break;
++}
++WRITE_RD(rmt_hit);
+diff --git a/riscv/riscv.mk.in b/riscv/riscv.mk.in
+index df29533a..e93377be 100644
+--- a/riscv/riscv.mk.in
++++ b/riscv/riscv.mk.in
+@@ -54,6 +54,7 @@ riscv_precompiled_hdrs = \
+ 	insn_template.h \
+ 
+ riscv_srcs = \
++	rvfilter_state.cc \
+ 	processor.cc \
+ 	execute.cc \
+ 	dts.cc \
+@@ -91,6 +92,10 @@ riscv_gen_hdrs = \
+ 
+ 
+ riscv_insn_ext_i = \
++	ruleload \
++	rulematch \
++	ipmatch \
++	inrange \
+ 	add \
+ 	addi \
+ 	addiw \
+diff --git a/riscv/rvfilter_state.cc b/riscv/rvfilter_state.cc
+new file mode 100644
+index 00000000..d3365cc4
+--- /dev/null
++++ b/riscv/rvfilter_state.cc
+@@ -0,0 +1,7 @@
++// RV-Filter (SPDX-License-Identifier: BSD-3-Clause, same as Spike)
++// The small rule table inside the core (TCAM-like), used by ruleload/rulematch.
++// Note: one table for the whole simulator, shared by all harts and not saved
++// or restored; enough for the single-hart experiments of RV-Filter.
++#include <cstdint>
++uint64_t rvf_tab[64][4];   // [src, dst, ports, proto | pmask << 32]
++uint64_t rvf_valid = 0;    // which slots are in use (bit mask)

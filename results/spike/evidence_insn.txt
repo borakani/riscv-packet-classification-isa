@@ -1,0 +1,5 @@
+# Spike execution log (spike -l), first occurrence of each RV-Filter instruction
+core   0: 0x000000000001015a (0x0085858b) ipmatch a1, a1, s0
+core   0: 0x00000000000101e6 (0x0085958b) inrange a1, a1, s0
+core   0: 0x00000000000103e0 (0x0000200b) ruleload zero, zero, zero
+core   0: 0x000000000001040a (0x00c7370b) rulematch a4, a4, a2

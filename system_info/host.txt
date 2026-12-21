@@ -1,0 +1,67 @@
+== date
+Mon Dec 21 06:55:11 AM UTC 2026
+== uname
+Linux 7.3.6-100.fc43.x86_64 x86_64
+== os-release
+NAME="Fedora Linux"
+VERSION="43 (Workstation Edition)"
+== lscpu
+Architecture:                            x86_64
+CPU(s):                                  20
+Model name:                              13th Gen Intel(R) Core(TM) i7-13700H
+Thread(s) per core:                      2
+Core(s) per socket:                      14
+Socket(s):                               1
+CPU(s) scaling MHz:                      76%
+CPU max MHz:                             5000.0000
+CPU min MHz:                             400.0000
+== memory
+               total        used        free      shared  buff/cache   available
+Mem:            15Gi       2.8Gi       717Mi       316Mi        12Gi        12Gi
+== host gcc
+gcc (GCC) 15.3.1 20260722 (Red Hat 15.3.1-1)
+== riscv gcc
+riscv-none-elf-gcc (xPack GNU RISC-V Embedded GCC x86_64) 14.2.0
+== spike commit
+7df94dc089650d157b48cfb2f6bf935166fc6124 2026-11-29 Merge pull request #2638 from abhinavagarwal07/upstream/csrs-config-h-first
+== spike version
+#define SPIKE_VERSION "1.1.1-dev"
+Spike RISC-V ISA Simulator 1.1.1-dev
+== pk commit
+9c61d29846d8521d9487a57739330f9682d5b542 2025-09-18 Misaligned fetch exception is not mandatorily delegable
+== RISCV prefix
+~/riscv
+== python
+Python 3.14.10
+== numpy
+2.3.5
+== scapy
+2.8.0
+== matplotlib
+3.11.2
+== fw1_10k md5
+ec35b225e2e575e01578e0bb0716ccc3  ~/rvfilter/fw1_10k
+== fw1_10k rules
+9379
+== data md5
+5dc92fd83934f329cc3a434672348712  exp_1000_early.txt
+695d2b4c884252473bf10ed1d3b4f14d  exp_1000_late.txt
+52cde950cb4e7457ee3001190e9804d1  exp_1000_nomatch.txt
+a08e32cdee589ed1fa8b8943ff5a1fea  exp_100_early.txt
+5d64b488c550a19252a9e585c6c5f791  exp_100_late.txt
+52cde950cb4e7457ee3001190e9804d1  exp_100_nomatch.txt
+535d3ba3e09ea0d8bfbb853d705773ca  exp_10_early.txt
+681925d3f83a81d5e8bc22dd8991590e  exp_10_late.txt
+52cde950cb4e7457ee3001190e9804d1  exp_10_nomatch.txt
+fb9bb51968d55952f1f78b3d20f7099b  pkts_1000_early.txt
+7eeb1821e9b1049bc0a10a4b93d391d8  pkts_1000_late.txt
+e0d7436e07baa7513fb35530d16ef3fe  pkts_1000_nomatch.txt
+91714684f5552fe1db7755992b9b04d9  pkts_100_early.txt
+63a987170197d2d2a12839a83922b3b7  pkts_100_late.txt
+2c262a5c18879e6fe47d9d80061005fb  pkts_100_nomatch.txt
+0bfb208f39684957b53070b18a07f49a  pkts_10_early.txt
+87d9e99f3dfca1cf532ebc538491c22a  pkts_10_late.txt
+28adb0cff632878a2a284b1e86916881  pkts_10_nomatch.txt
+492a6cb453c80107be9151c67dd81d72  rules_1000.txt
+d02fba699b5b3b89387085aad9c3e669  rules_100.txt
+db4c50453408c6418f9f75bcc33151ca  rules_10.txt

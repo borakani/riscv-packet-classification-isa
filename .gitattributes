@@ -1,0 +1,11 @@
+# Keep data files byte-exact on every platform (their MD5 sums are checked)
+experiment/data/*.txt -text
+experiment/data/MD5SUMS -text
+third_party/neurocuts/fw1_10k -text
+*.patch -text
+
+# Shell scripts must keep LF line endings
+*.sh text eol=lf
+
+*.pdf binary
+*.png binary

@@ -1,0 +1,308 @@
+\documentclass[conference]{IEEEtran}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage{graphicx}
+\usepackage{cite}
+\usepackage{url}
+\usepackage{xcolor}
+
+\newcommand{\insn}[1]{\texttt{#1}}
+\newcommand{\file}[1]{\texttt{#1}}
+\def\UrlBreaks{\do\/\do-\do.\do_}
+
+\pdfinfo{/Title (RV-Filter: Accelerating Firewall Packet Classification with Custom RISC-V Instructions) /Author (Ekrem Bora Kani)}
+\begin{document}
+
+\title{RV-Filter: Accelerating Firewall Packet\\ Classification with Custom RISC-V Instructions\\
+\large Final Report with Experimental Details and Artifact Description}
+
+\author{\IEEEauthorblockN{Ekrem Bora Kani}
+\IEEEauthorblockA{Department of Computer Engineering\\
+Ankara Y{\i}ld{\i}r{\i}m Beyaz{\i}t University, Ankara, Turkey}}
+
+\maketitle
+
+\begin{abstract}
+RV-Filter studies how far small custom instructions can speed up the packet classification loop of a firewall on a RISC-V core. Two kinds of extensions were designed, implemented in the Spike ISA simulator and evaluated on ClassBench firewall rule sets. Per-field instructions, \insn{ipmatch} and \insn{inrange}, shorten each rule check but give only 1.13--1.28$\times$ fewer instructions, because most of the remaining cost is the per-rule loop. A table-based pair, \insn{ruleload} and \insn{rulematch}, compares a packet with $K$ rules held inside the core in a single instruction. With packets processed in bursts it executes up to 6.2$\times$ fewer instructions than the baseline for $K=8$ and up to 13.6$\times$ for $K=16$ on 1000 rules, but gives almost no gain when packets are handled one at a time. The baseline was also run on an Orange Pi RV2 board: its instruction counts agree with Spike within 0.2--0.7\% on the long runs, and its measured CPI of 0.79 at 1.8\,GHz turns the savings into an estimated 3.2\,$\mu$s versus 0.53\,$\mu$s per packet. All 1.44 million classifications match an independent reference classifier. This report documents the hardware, software versions, simulator changes, workload generation and measurement procedure in full, and describes an artifact with which the study can be repeated; repeating the simulator part from the artifact alone on a different machine reproduced every instruction count exactly.
+\end{abstract}
+
+\section{Introduction}
+A firewall compares the header of every packet with an ordered list of rules over the 5-tuple: source and destination IP, source and destination port, and protocol. The first matching rule decides the action. On a general-purpose CPU there is no instruction for ``does this packet match this rule'', so each check becomes a chain of loads, masks, comparisons and branches, repeated for every rule and every packet.
+
+RISC-V is an open ISA that reserves opcode space for custom extensions~\cite{riscvspec}. RV-Filter uses this space to accelerate the simplest classification method, linear first-match search~\cite{gupta2001}, and asks how much a small in-core change can gain. The project made four contributions:
+\begin{itemize}
+\item two per-field instructions, \insn{ipmatch} and \insn{inrange}, and a measurement showing that their gain is limited by loop overhead;
+\item a table-based pair, \insn{ruleload} and \insn{rulematch}, designed from that measurement to remove the per-rule loop cost;
+\item an implementation of all four instructions in Spike, with a filter that is built in three versions and checked against an independent reference;
+\item measurements on a real RISC-V board that validate the simulator counts and convert instruction savings into time estimates.
+\end{itemize}
+Sections~\ref{sec:design}--\ref{sec:impl} describe the instructions and their implementation, Section~\ref{sec:setup} the platforms and software, Section~\ref{sec:workload} the workload, Section~\ref{sec:method} the measurement procedure, Section~\ref{sec:results} the results, and Section~\ref{sec:artifact} the artifact and how to repeat the study.
+
+\section{Background and Related Work}
+Packet classification algorithms trade memory for speed, from linear search to decision trees and hashing~\cite{gupta2001}. Hardware routers often use ternary content-addressable memory (TCAM), which compares a key with every stored entry in parallel and returns the first match~\cite{pagiamtzis2006}. \insn{rulematch} is a small in-core version of this idea.
+
+Several works extend RISC-V for networking or for specific kernels. Pnevmatikou \emph{et al.}~\cite{pnevmatikou2020} attach a HyperSplit accelerator to a RISC-V core on an FPGA, and PsPIN~\cite{pspin} places clusters of RISC-V cores inside the network interface. Marshall \emph{et al.}~\cite{marshall2021} design scalar AES extensions and evaluate them by instruction count and hardware cost, which is the style of evaluation used here. Funck \emph{et al.}~\cite{funck2022} show how a virtual prototype can drive the design of ISA extensions before hardware exists; Spike plays this role in RV-Filter. Unlike the accelerator-based works, RV-Filter keeps all new logic inside the core pipeline and measures what this low-cost change gains.
+
+\section{Design}\label{sec:design}
+
+\subsection{Per-Field Instructions}
+\insn{ipmatch} performs a masked prefix match: $(\mathrm{rs1} \,\&\, \mathrm{mask}) = \mathrm{rule\ IP}$. It needs three inputs, but R-type offers two source registers, so the mask and the pre-masked rule IP share one 64-bit register, $\mathrm{rs2} = (\mathrm{mask} \ll 32) \,|\, \mathrm{rule\ IP}$. This packing is done once per rule at load time. \insn{inrange} checks both ports at once: the two 16-bit ports fit in \insn{rs1} and the four 16-bit bounds in \insn{rs2}. Both instructions return 1 or 0.
+
+\subsection{Table-Based Instructions}
+Checkpoint~2 showed that most rules fail at the first field, where the per-field instructions save only one of seven instructions and the loop itself costs three (Section~\ref{sec:res-field}). \insn{rulematch} removes this loop overhead by checking many rules in one instruction. The core holds a small rule table of $K$ entries, each storing a packed rule. \insn{ruleload} writes one rule from memory into a slot; with a zero address it clears the table. \insn{rulematch} compares the packet with all valid entries in parallel and returns the index of the first match, or $-1$. The whole packet fits into two registers: both IP addresses in \insn{rs1} (64 bits) and both ports and the protocol in \insn{rs2} (40 bits), so the instruction stays R-type.
+
+\subsection{Rule Sets Larger Than the Table}
+A rule set larger than $K$ entries must be loaded into the table block by block. Reloading the table for every packet would cost as much as the scan it replaces, so packets are processed in bursts of $B$, as network software such as DPDK~\cite{dpdk} already does: the first $K$ rules are loaded, every pending packet of the burst is matched against them, matched packets leave the pending list, and the next $K$ rules are loaded. Larger bursts spread the loading cost over more packets but make the first packet of a burst wait longer, so $B$ trades throughput for latency. Packets of a burst are still classified one after another on one core; the parallelism is across the $K$ rules of the table, not across packets.
+
+\section{Implementation}\label{sec:impl}
+
+\subsection{Instruction Encoding and Semantics}
+All four instructions use the \emph{custom-0} major opcode (\insn{0001011}, 0x0B), R-type format and \insn{funct7}~=~0; \insn{funct3} selects the instruction (Table~\ref{tab:enc}). In Spike each one is identified by a match value and the standard R-type mask \insn{0xfe00707f}. Because the opcode occupies only the lowest seven bits, the last hexadecimal byte of an encoding also contains bit~0 of \insn{rd}: \insn{ipmatch a1,a1,s0} encodes as \insn{0x0085858b} and \insn{rulematch a4,a4,a2} as \insn{0x00c7370b}.
+
+\begin{table}[t]
+\centering
+\caption{Custom instructions (custom-0, R-type, \insn{funct7} = 0, mask \insn{0xfe00707f})}
+\label{tab:enc}
+\footnotesize
+\setlength{\tabcolsep}{3pt}
+\begin{tabularx}{\columnwidth}{@{}l c c >{\raggedright\arraybackslash}X@{}}
+\toprule
+Instr. & \insn{funct3} & Match & Operands $\rightarrow$ result \\
+\midrule
+\insn{ipmatch}   & 000 & \insn{0x000b} & rs1[31:0]: packet IP; rs2: mask[63:32], masked rule IP[31:0] $\rightarrow$ 1 if $(\mathrm{IP}\,\&\,\mathrm{mask}) = \mathrm{rule\ IP}$ \\
+\insn{inrange}   & 001 & \insn{0x100b} & rs1: sport[31:16], dport[15:0]; rs2: slo, shi, dlo, dhi (16 bits each) $\rightarrow$ 1 if both ports in range \\
+\insn{ruleload}  & 010 & \insn{0x200b} & rs1: address of a 32-byte packed rule (0 = clear table); rs2: slot $\rightarrow$ writes entry, rd = 0 \\
+\insn{rulematch} & 011 & \insn{0x300b} & rs1: src IP[63:32], dst IP[31:0]; rs2: sport[39:24], dport[23:8], proto[7:0] $\rightarrow$ first matching slot or $-1$ \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+A table entry holds four 64-bit words in the layout of the packed rule in memory: source (mask$\,\|\,$masked IP), destination (same), ports (\insn{slo}$\,\|\,$\insn{shi}$\,\|\,$\insn{dlo}$\,\|\,$\insn{dhi}) and protocol (protocol mask$\,\|\,$masked protocol). \insn{ruleload} reads the four words with normal data loads; \insn{rulematch} checks, for every valid slot in increasing order, the two masked IPs, the two port ranges and the masked protocol, and returns the lowest matching slot. This lowest-index rule preserves first-match order inside a block, and blocks are processed in rule order.
+
+\subsection{Simulator}
+Spike defines an instruction by four pieces: its match/mask pair (\file{riscv/encoding.h}), its behaviour as a C++ fragment (\file{riscv/insns/<name>.h}), an entry in the instruction list of the build (\file{riscv/riscv.mk.in}) and a disassembler entry (\file{disasm/disasm.cc}). RV-Filter changes these three existing files and adds five new ones: the four behaviour files and \file{riscv/rvfilter\_state.cc}, which holds the new processor state, a table of 64 entries of $4\times64$ bits and a 64-bit valid mask. The instructions are added to the base integer extension list, so they are always enabled. Spike evaluates the table entries in a loop but retires \insn{rulematch} as a single instruction, as in hardware where the comparators work in parallel; the table supports up to 64 entries and the software chooses $K\le 64$. The complete change is one patch of 166 lines against Spike commit \insn{7df94dc0} (Section~\ref{sec:artifact}).
+
+A unit test (\file{test\_insn.c}) checks \insn{ipmatch} and \insn{inrange} on 12 boundary cases: a /24 inside and just outside, a /0 wildcard, a /32 exact match and its neighbour, an exact port and its neighbour, the first, last and one-below values of a 1024--65535 range, and a source-port restriction. All 12 pass. Running a program with Spike's \insn{-l} option shows the instructions decoded by name, e.g.\ \insn{0x0000200b ruleload zero,zero,zero} (a table clear) and \insn{0x00c7370b rulematch a4,a4,a2}.
+
+\subsection{Filter Program}
+One C file (\file{filter.c}) builds all versions through preprocessor flags (Table~\ref{tab:builds}). Packets are stored as 16-byte records with the two ports next to each other, so one 32-bit load yields \insn{(sport}$\,\ll16)\,|\,$\insn{dport}, the operand of \insn{inrange}. The baseline keeps each rule as separate fields (32~bytes); the custom and \insn{rulematch} builds pack each rule into the 32-byte format above when the rules are loaded. The new instructions are emitted with the GNU assembler's \insn{.insn r 0x0B, funct3, 0, rd, rs1, rs2} directive in inline assembly, so no compiler change is needed. On other architectures the same functions fall back to C emulations, which were used to test the program logic on the host.
+
+\begin{table}[t]
+\centering
+\caption{Build options of \file{filter.c}}
+\label{tab:builds}
+\footnotesize
+\setlength{\tabcolsep}{3pt}
+\begin{tabularx}{\columnwidth}{@{}l l >{\raggedright\arraybackslash}X@{}}
+\toprule
+Flags & Build & Classification loop \\
+\midrule
+(none)            & baseline  & five field checks per rule in plain C \\
+\insn{-DCUSTOM}    & custom    & \insn{ipmatch} for both IPs, \insn{inrange} for both ports, C for the protocol \\
+\insn{-DRULEMATCH} & rulematch & bursts of $B$ packets, blocks of $K$ rules, one \insn{rulematch} per pending packet and block \\
+\insn{-DBOARD}     & any       & measurement with Linux perf counters and a clock instead of \insn{instret} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+In the \insn{rulematch} build each pending packet of a burst is a 24-byte record holding its two operand words and its index; a matched packet is removed by moving the last pending record into its place. The first version kept pending packets as an index array into separate arrays, and the compiler generated 17 instructions per \insn{rulematch} call, giving 3.2$\times$ on 1000 rules. The record layout reduced this to 7 instructions and the result to 6.2$\times$. Only the data layout changed; the baseline never had this indirection.
+
+The program reads the rules, packets and expected answers from text files. Only the classification loop is measured: reading files and packing rules happen before the first counter read; building the operand words of each packet in the \insn{rulematch} build happens inside the loop and is counted. After the loop every result is compared with the expected first-match index, and the program prints one \insn{RESULT} line with the instruction count, the number of correct answers and, for the board build, cycles, elapsed time and CPI.
+
+\section{Experimental Setup}\label{sec:setup}
+Table~\ref{tab:env} lists the platforms and software. All information was collected on the machines with the scripts included in the artifact.
+
+\begin{table}[t]
+\centering
+\caption{Platforms and software}
+\label{tab:env}
+\footnotesize
+\setlength{\tabcolsep}{2.5pt}
+\begin{tabularx}{\columnwidth}{@{}l >{\raggedright\arraybackslash}X@{}}
+\toprule
+\multicolumn{2}{@{}l}{\textbf{Host} (simulation, workload generation)} \\
+\midrule
+CPU & Intel Core i7-13700H, 14 cores / 20 threads, up to 5.0\,GHz; 16\,GB RAM \\
+OS & Fedora Linux 43 (Workstation), kernel 7.3.6, x86-64 \\
+Simulator & Spike 1.1.1-dev, commit \insn{7df94dc089650d15}, 2026-11-29, plus the RV-Filter patch; default ISA, no \insn{--isa} option \\
+Proxy kernel & riscv-pk commit \insn{9c61d29846d8521d}, 2025-09-18 \\
+Cross compiler & xPack riscv-none-elf-gcc 14.2.0-3 \\
+Flags & \insn{-O2 -march=rv64gc\_zicsr\_zifencei -mabi=lp64d} \\
+Python & 3.14.10; NumPy 2.3.5; Scapy 2.8.0; Matplotlib 3.11.2 \\
+\midrule
+\multicolumn{2}{@{}l}{\textbf{Board} (real-hardware baseline)} \\
+\midrule
+Board & Orange Pi RV2, SpacemiT Ky X1 SoC; 7.6\,GB RAM \\
+CPU & 8$\times$ SpacemiT X60, RV64GCV (with Zba, Zbb, Zbs, Zicond and others); 2 clusters of 4 cores; 32\,KB L1I and 32\,KB L1D per core, 512\,KB L2 per cluster \\
+Clock & governor \insn{performance}, 1.8\,GHz (min 614\,MHz, max 1.8\,GHz) \\
+OS & Armbian 26.11 (Debian 13 trixie), kernel 6.18.50-current-spacemit \\
+Compiler & GCC 14.2.0 (Debian 14.2.0-19), native, \insn{-O2 -DBOARD}, default target \\
+Counters & perf 6.12.118; \insn{perf\_event\_paranoid}~=~2; \insn{perf\_user\_access}~=~1 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+The host runs only the simulator; its speed affects how long a run takes, never the instruction counts. With \insn{perf\_user\_access}~=~1 the kernel does not let user programs read the cycle and instruction counters directly, which is why the board build uses \insn{perf\_event\_open}.
+
+\section{Workload}\label{sec:workload}
+\textit{Rule set.} The rules come from the ClassBench~\cite{classbench} firewall set \insn{fw1\_10k} distributed with NeuroCuts~\cite{neurocuts} (MD5 \insn{ec35b225e2e575e01578e0bb0716ccc3}, 9379 rules). The first 10, 100 and 1000 rules, in their original order, form the three rule sets. Each rule has source and destination prefixes, source and destination port ranges, and a protocol with a mask. In the 1000-rule set, 44\% of the rules have a /32 source prefix, 6\% a wildcard source, 47\% an unrestricted source port, 41\% an exact destination port, and all but one a fixed protocol.
+
+\textit{Packets.} \file{gen\_workload.py} creates 10{,}000 packets for each rule set and three scenarios by rejection sampling, checking every candidate with a reference classifier written in NumPy that is independent of the C code. Let $b=\max(1,\lfloor n/10\rfloor)$ for $n$ rules.
+\begin{itemize}
+\item \emph{early}: pick a rule uniformly from the first $b$ rules and draw a packet inside it (random host bits under each prefix, ports uniform in each range, the rule's protocol or TCP/UDP if the protocol is a wildcard); keep it if its first match is among the first $b$ rules;
+\item \emph{late}: the same with the last $b$ rules;
+\item \emph{no match}: draw all five fields uniformly (protocol from TCP, UDP, ICMP); keep the packet if no rule matches, so every rule is checked.
+\end{itemize}
+Each scenario uses its own Python \insn{random.Random} generator seeded with the string \insn{"42-<n>-<scenario>"}, so the files are deterministic. The mean first-match index is 0.0, 4.5 and 49.3 for \emph{early} and 9.0, 94.5 and 949.2 for \emph{late} with 10, 100 and 1000 rules. The generator writes the rules, packets and expected answers as text files, which the filter reads, and the packets also as \insn{.pcap} files through Scapy for inspection. The text files are identical on the host and the board (same MD5 checksums), and the artifact lists their checksums.
+
+\section{Measurement Procedure}\label{sec:method}
+\textit{Simulator.} Each build is run as \insn{spike pk ./filter rules pkts exp [K B]}. The program reads the \insn{instret} CSR before and after the classification loop; the difference is the number of instructions retired in the loop, which on Spike is exact and repeats to the last digit. Spike runs the baseline and custom builds for all nine configurations (3 rule sets $\times$ 3 scenarios) and the \insn{rulematch} build for $K \in \{4, 8, 16\}$ and $B \in \{1, 32, 256\}$, 99 runs in total, once each. The scripts \file{run\_all.sh} and \file{run\_rm.sh} contain the exact commands.
+
+\textit{Board.} The baseline is compiled natively with \insn{gcc -O2 -DBOARD}. Around the same loop the program opens two hardware counters with \insn{perf\_event\_open} (instructions and CPU cycles, user mode only, this process on any CPU), resets and enables them, and reads \insn{CLOCK\_MONOTONIC}; after the loop it reads the clock again and disables and reads the counters. Each of the nine configurations is run five times, pinned to core~5 with \insn{taskset}, and the median of the five runs is reported. The board is shared with other users; pinning to one core and taking the median of five runs limit interference from other activity, and the run-to-run spread is reported in Section~\ref{sec:results}.
+
+\textit{Metrics.} \emph{Instructions per packet} is the loop's instruction count divided by 10{,}000. \emph{Speedup} is the baseline's instructions per packet divided by the variant's. On the board, $\mathrm{CPI} = \mathrm{cycles}/\mathrm{instructions}$ and time per packet is the elapsed time divided by 10{,}000. Time for the builds that the board cannot execute is estimated as
+\begin{equation}
+t \approx N_\mathrm{instr}^\mathrm{Spike} \times \mathrm{CPI}_\mathrm{board} / f,\qquad f = 1.8\,\mathrm{GHz},
+\end{equation}
+with the CPI of the baseline in the same configuration. This assumes that each new instruction completes in one cycle and that the custom code runs at the baseline's CPI.
+
+\section{Results}\label{sec:results}
+
+\subsection{Correctness}
+All 99 Spike runs and all 45 board runs return the same first-match rule index as the reference classifier for every packet, 1.44 million classifications in total. Running the custom build on the board stops with an illegal-instruction exception (SIGILL, exit code 132), which confirms that the gains come from the new instructions.
+
+\subsection{Per-Field Instructions}\label{sec:res-field}
+\insn{ipmatch} and \insn{inrange} reduce instructions per packet by 1.13--1.28$\times$, settling at 1.17$\times$ for 1000 rules (Fig.~\ref{fig:configs}). In the no-match runs the difference is exactly one instruction per rule: a rule rejected at the first field costs 7 instructions in the baseline and 6 in the custom build, and 3 of these are the loop itself. A rule checked across all five fields costs about 22 versus 14 instructions, close to the Checkpoint~1 estimate of 22 versus 15. The bottleneck is therefore the per-rule loop rather than the field check.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{fig_configs.pdf}
+\caption{Speedup in executed instructions over the baseline for all nine configurations on Spike.}
+\label{fig:configs}
+\end{figure}
+
+\subsection{Table-Based Instructions}\label{sec:res-table}
+Table~\ref{tab:rm} and Fig.~\ref{fig:kb} show the \insn{rulematch} results.
+
+\begin{table}[t]
+\centering
+\caption{Instructions per packet on Spike: baseline vs.\ \insn{rulematch} with $K = 8$ (speedup in parentheses)}
+\label{tab:rm}
+\footnotesize
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{@{}r l r r r r@{}}
+\toprule
+Rules & Case & Baseline & $B=1$ & $B=32$ & $B=256$ \\
+\midrule
+10   & early    &   36.7 &  124.7 (0.3) &   40.6 (0.9) &   38.1 (1.0) \\
+10   & no match &   84.7 &  142.7 (0.6) &   40.2 (2.1) &   37.1 (2.3) \\
+100  & late     &  698.3 &  721.8 (1.0) &  148.2 (4.7) &  131.4 (5.3) \\
+100  & no match &  714.7 &  733.7 (1.0) &  144.0 (5.0) &  127.1 (5.6) \\
+1000 & early    &  381.6 &  428.6 (0.9) &  103.0 (3.7) &   86.1 (4.4) \\
+1000 & late     & 7051.1 & 6389.3 (1.1) & 1160.7 (6.1) & 1006.0 (7.0) \\
+1000 & no match & 7383.5 & 6685.7 (1.1) & 1198.2 (6.2) & 1043.4 (7.1) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{fig_kb.pdf}
+\caption{Effect of table size $K$ and burst size $B$ on 1000 rules with no match (worst case).}
+\label{fig:kb}
+\end{figure}
+
+\textit{Bursts are essential.} With $B=1$ the table is refilled for every packet, and \insn{ruleload} costs as much as the scan it saves: 0.79--1.37$\times$ on 1000 rules, and a slowdown for small rule sets. With $B=32$ the speedup on 1000 rules reaches 3.3$\times$, 6.2$\times$ and 10.9$\times$ for $K = 4$, 8 and 16, and with $B=256$ it reaches 13.6$\times$ for $K=16$.
+
+\textit{Larger tables help almost linearly.} Doubling $K$ roughly doubles the speedup once the loading cost is spread over a burst, because each \insn{rulematch} replaces $K$ loop iterations. For $K=8$ and 1000 rules a packet that matches nothing needs 125 \insn{rulematch} calls of about 7 instructions each, about 875 instructions, plus its share of the table loads; the measured 1198 instructions per packet agree with this count.
+
+\textit{Small rule sets gain little.} With 10 rules there is little scanning to save, and refilling the table per burst dominates (0.9--2.3$\times$). These numbers are pessimistic: 10 rules fit in a 16-entry table, which real hardware would load once and keep, while our software reloads it for every burst.
+
+\subsection{Real Hardware}
+Table~\ref{tab:board} summarizes the board runs. For the long runs (100 and 1000 rules, late and no match) the instruction counts measured with perf agree with Spike within 0.2--0.7\%, so the simulator counts describe the real program. For short runs the difference is larger, 1--8\%, because the measurement itself adds a fixed cost of about 30{,}000 user-mode instructions (clock and perf calls inside the measured region), about 3 per packet, which matters only when each packet needs few instructions (10 rules or early matches). For the long runs the cycle count divided by the elapsed time gives 1.80--1.83\,GHz, matching the governor setting; for runs shorter than 1\,ms the same ratio rises to 2.0--2.5\,GHz, which shows that the counters and the clock are not read at exactly the same points and makes CPI and time less reliable for those runs. The measured CPI is 0.77--0.80 for the long runs, below 1 because the X60 can issue two instructions per cycle, and 0.8--1.2 for short ones, where short loops and branches dominate.
+
+Across the five repetitions the time per packet varies by 0.6\% (1000 rules, late) to 11\% (100 rules, early) between the fastest and the slowest run; the instruction counts vary by less than 0.1\% for the long runs. The medians are reported.
+
+\begin{table}[t]
+\centering
+\caption{Orange Pi RV2, baseline (median of 5) and estimated time per packet for the custom builds}
+\label{tab:board}
+\footnotesize
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}r l r r r r r@{}}
+\toprule
+& & \multicolumn{3}{c}{Measured baseline} & \multicolumn{2}{c}{Estimated (ns/pkt)} \\
+\cmidrule(lr){3-5}\cmidrule(l){6-7}
+Rules & Case & $\Delta$ instr. & CPI & ns/pkt & custom & \insn{rulematch} \\
+\midrule
+10   & no match & +3.7\% & 0.90 &   39.4 &   37.5 &  20.2 \\
+100  & late     & +0.5\% & 0.77 &  293.7 &  253.2 &  63.0 \\
+100  & no match & +0.7\% & 0.77 &  303.8 &  264.3 &  61.9 \\
+1000 & early    & +1.0\% & 0.82 &  170.1 &  147.2 &  46.8 \\
+1000 & late     & +0.2\% & 0.79 & 3104.0 & 2648.8 & 510.7 \\
+1000 & no match & +0.2\% & 0.79 & 3244.5 & 2772.8 & 526.5 \\
+\bottomrule
+\multicolumn{7}{@{}p{\columnwidth}@{}}{\scriptsize $\Delta$ instr.: board vs.\ Spike. Estimates use Spike counts, the board CPI and 1.8\,GHz; \insn{rulematch} with $K=8$, $B=32$.}
+\end{tabular}
+\end{table}
+
+On 1000 rules with no match, the measured baseline takes 3.24\,$\mu$s per packet. Under the stated assumptions, the per-field instructions would take 2.77\,$\mu$s and \insn{rulematch} ($K=8$, $B=32$) 0.53\,$\mu$s. If \insn{rulematch} took three cycles instead of one, the two extra cycles per call (about 125 calls per packet) would add about 250 cycles to about 946, and the estimated speedup would still be about 4.9$\times$.
+
+\section{Discussion}
+\textit{Hardware cost.} \insn{ipmatch} needs a 32-bit AND and an equality comparator, and \insn{inrange} four 16-bit magnitude comparators; both fit in a normal ALU stage. \insn{rulematch} needs, for each of the $K$ entries, two masked 32-bit comparisons, four 16-bit range comparisons and an 8-bit protocol check, followed by a $K$-input priority encoder, plus about 208 bits of storage per entry (roughly 208\,B for $K=8$ and 416\,B for $K=16$). The table is also new architectural state, which an operating system would have to save and restore on a context switch like other registers. The results therefore form a cost--benefit curve: about 1.2$\times$ for a few gates, and 6--14$\times$ for a small TCAM-like table and comparator array, provided packets arrive in bursts.
+
+\textit{Limitations and threats to validity.} Spike is a functional simulator, so all custom-instruction times are estimates; area, power and latency of \insn{rulematch} were not measured. For large $K$ the comparators and priority encoder may need more than one cycle; since \insn{rulematch} runs once per $K$ rules, a multi-cycle latency would reduce but not remove the gain. The estimates also assume the custom code has the baseline's CPI, although its memory access pattern differs (\insn{ruleload} reads 32 bytes per rule). The rule sets are synthetic ClassBench sets of one type (fw1) and the packets are generated, not captured. The software reloads the table for every burst even when the rules fit, which underestimates the gain for small rule sets. Board timings for runs shorter than 1\,ms include a measurement overhead (Section~\ref{sec:results}). Finally, the counts depend on the code the compiler generates for the whole of \insn{main}: while preparing the public repository, adding input checks outside the measured loop changed the block layout of the loop, and the \insn{rulematch} build ($K=8$, $B=32$, 1000 rules, no match) then executed 952 instead of 1198 instructions per packet, the baseline 7378 instead of 7384. The published numbers therefore belong to one specific program and compiler, and the repository keeps that program's logic unchanged; the effect also shows that the reported \insn{rulematch} gain is not an upper bound.
+
+\section{Artifact and Reproduction}\label{sec:artifact}
+\textit{Contents.} The artifact contains: the Spike patch (\file{spike\_rvfilter.patch}) and the five new source files; the filter, the unit test and the workload generator with the input rule set; the generated data files with their checksums; the scripts for all Spike and board runs and for the summaries; all raw results (\insn{RESULT} lines) and derived tables; the environment reports of both machines; and this report with its sources. The artifact is published as a public repository, \url{https://github.com/borakani/riscv-packet-classification-isa}, under the MIT license; the rule file from NeuroCuts keeps its Apache-2.0 license and the Spike patch Spike's BSD-3-Clause license.
+
+\textit{Procedure.} (1)~Check out Spike commit \insn{7df94dc0}, initialise its submodules, apply the patch and build it; build riscv-pk commit \insn{9c61d298} with the same prefix; install the xPack RISC-V GCC 14.2.0-3. (2)~Optionally regenerate the data with \insn{gen\_workload.py fw1\_10k --seed 42} and compare the checksums. (3)~Run \insn{run\_all.sh} and \insn{run\_rm.sh}; every run must report \insn{correct=10000/10000}, and with the same compiler the instruction counts must equal the published ones. (4)~On a RISC-V Linux board with the \insn{performance} governor, run \insn{run\_board.sh}. The \file{README.md} of the artifact gives every command.
+
+\textit{Independent re-run.} To check the artifact, the simulator part was repeated from it alone on a different machine: an x86-64 container with Ubuntu~24.04, g++~13.3 for building Spike, Python~3.13 and NumPy~2.5.3, using the same xPack cross compiler. Spike was built from the stated commit and the patch, riscv-pk from its commit, and the workload was regenerated with seed~42. All 21 data files were bit-identical to the published ones, the unit test passed 12 of 12 cases, and all 99 Spike runs reported \insn{correct=10000/10000} with instruction counts equal to the published values in 99 of 99 runs. The same check was repeated with the final repository, whose comments and messages were translated to English, with the same result. The whole simulator part took about 20\,s on two cores. The board measurements were not repeated, since they depend on the board, but the board and host used identical data files.
+
+\section{Conclusion}
+Small per-field instructions make each rule check cheaper but leave the per-rule loop untouched, which limits them to about 1.2$\times$. Moving the loop into hardware with a small in-core rule table gives 6.2$\times$ ($K=8$) to 13.6$\times$ ($K=16$) on 1000 rules, but only when packets are processed in bursts; handled one at a time, the table reload cancels the gain. The simulator counts match a real RISC-V board, which grounds the time estimates. Future work includes keeping the table resident when the rule set fits, an RTL implementation to measure the real latency and area of \insn{rulematch}, and evaluation on other ClassBench rule types and on captured traffic.
+
+\begin{thebibliography}{12}
+
+\bibitem{riscvspec}
+A.~Waterman and K.~Asanovi\'{c}, Eds., \emph{The RISC-V Instruction Set Manual, Volume I: Unprivileged ISA}. RISC-V International.
+
+\bibitem{gupta2001}
+P.~Gupta and N.~McKeown, ``Algorithms for packet classification,'' \emph{IEEE Network}, vol.~15, no.~2, pp.~24--32, 2001.
+
+\bibitem{pagiamtzis2006}
+K.~Pagiamtzis and A.~Sheikholeslami, ``Content-addressable memory (CAM) circuits and architectures: A tutorial and survey,'' \emph{IEEE J. Solid-State Circuits}, vol.~41, no.~3, pp.~712--727, 2006.
+
+\bibitem{pnevmatikou2020}
+A.~Pnevmatikou, G.~Lentaris, D.~Soudris, and N.~Kokkalis, ``Fast packet classification using RISC-V and HyperSplit acceleration on FPGA,'' in \emph{Proc. IEEE ISCAS}, 2020, pp.~1--5.
+
+\bibitem{pspin}
+S.~Di~Girolamo, A.~Kurth, A.~Calotoiu, T.~Benz, T.~Schneider, J.~Ber\'{a}nek, L.~Benini, and T.~Hoefler, ``A RISC-V in-network accelerator for flexible high-performance low-power packet processing,'' in \emph{Proc. ACM/IEEE ISCA}, 2021, pp.~958--971.
+
+\bibitem{marshall2021}
+B.~Marshall, G.~R.~Newell, D.~Page, M.-J.~O.~Saarinen, and C.~Wolf, ``The design of scalar AES instruction set extensions for RISC-V,'' \emph{IACR Trans. Cryptographic Hardware and Embedded Systems}, vol.~2021, no.~1, pp.~109--136, 2020.
+
+\bibitem{funck2022}
+M.~Funck, V.~Herdt, and R.~Drechsler, ``Virtual prototype driven design, implementation and evaluation of RISC-V instruction set extensions,'' in \emph{Proc. IEEE DDECS}, 2022, pp.~14--19.
+
+\bibitem{dpdk}
+DPDK Project, ``Data Plane Development Kit,'' \url{https://www.dpdk.org}.
+
+\bibitem{spike}
+RISC-V International, ``Spike RISC-V ISA simulator,'' \url{https://github.com/riscv-software-src/riscv-isa-sim}.
+
+\bibitem{classbench}
+D.~E.~Taylor and J.~S.~Turner, ``ClassBench: A packet classification benchmark,'' in \emph{Proc. IEEE INFOCOM}, 2005.
+
+\bibitem{neurocuts}
+E.~Liang, H.~Zhu, X.~Jin, and I.~Stoica, ``Neural packet classification,'' in \emph{Proc. ACM SIGCOMM}, 2019, doi: 10.1145/3341302.3342221.
+
+\end{thebibliography}
+
+\end{document}
