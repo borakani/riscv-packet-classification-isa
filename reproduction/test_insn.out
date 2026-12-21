@@ -1,0 +1,14 @@
+ipmatch 192.168.1.77 in 192.168.1.0/24     got=1 exp=1  OK
+ipmatch 192.168.2.1  in 192.168.1.0/24     got=0 exp=0  OK
+ipmatch 8.8.8.8      in 0.0.0.0/0          got=1 exp=1  OK
+ipmatch 10.0.0.5     in 10.0.0.5/32        got=1 exp=1  OK
+ipmatch 10.0.0.6     in 10.0.0.5/32        got=0 exp=0  OK
+inrange (12345,80)   src any, dst 80       got=1 exp=1  OK
+inrange (12345,81)   src any, dst 80       got=0 exp=0  OK
+inrange (5,1024)     dst 1024-65535        got=1 exp=1  OK
+inrange (5,1023)     dst 1024-65535        got=0 exp=0  OK
+inrange (5,65535)    dst 1024-65535        got=1 exp=1  OK
+inrange (53,9999)    src 53, dst any       got=1 exp=1  OK
+inrange (54,9999)    src 53, dst any       got=0 exp=0  OK
+
+12/12 tests passed

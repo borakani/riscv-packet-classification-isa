@@ -9,3 +9,6 @@ third_party/neurocuts/fw1_10k -text
 
 *.pdf binary
 *.png binary
+
+# Keep the report sources out of the language statistics
+docs/** linguist-documentation

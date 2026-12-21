@@ -26,7 +26,7 @@ __pycache__/
 *.pyc
 *.aux
 *.log
-*.out
+docs/latex/*.out
 *.synctex.gz
 IEEEtran.cls
 .DS_Store
